@@ -61,6 +61,45 @@ const schemas: Record<string, Schema> = {
       }),
     }),
   }),
+  AuthAuditEntry: obj({
+    id: { type: "integer", description: "Grows with every entry; pass the last one as `before` for the next page." },
+    at: dateTime,
+    type: {
+      type: "string",
+      description:
+        "`change` for a change through the product's API, `refused` for a request the person or token had no role for, and the events of sign-in, members, tokens and backups.",
+    },
+    actorKind: { type: "string", enum: ["person", "token", "system"] },
+    actorId: nullable(str),
+    actorName: nullable({ type: "string", description: "The name and email, or the token's name, at that time." }),
+    target: nullable(str),
+    method: nullable({ type: "string", description: "The request's method, for `change` and `refused`." }),
+    path: nullable({ type: "string", description: "The request's path without its query, for `change` and `refused`." }),
+    status: nullable({ type: "integer" }),
+    ip: nullable(str),
+    detail: nullable(str),
+  }),
+  AuthBackups: obj({
+    enabled: { type: "boolean", description: "False when the install turned backups off (OPENASY_BACKUP_KEEP=off)." },
+    folder: nullable({ type: "string", description: "Where they are in the container." }),
+    keep: nullable(obj({ daily: { type: "integer" }, weekly: { type: "integer" }, monthly: { type: "integer" } })),
+    encrypted: { type: "boolean", description: "Encrypted with the product's secrets key, which a restore needs." },
+    running: { type: "boolean" },
+    bytes: { type: "integer", description: "The space all of them use." },
+    freeBytes: nullable({ type: "integer" }),
+    error: nullable(obj({ at: dateTime, detail: str })),
+    backups: {
+      type: "array",
+      description: "The newest first. Each was read back, opened and checked before it was listed.",
+      items: obj({
+        name: str,
+        kind: { type: "string", enum: ["daily", "upgrade", "manual"] },
+        at: dateTime,
+        bytes: { type: "integer" },
+        sealed: { type: "boolean" },
+      }),
+    },
+  }),
   AuthMember: obj({
     id: str,
     email: str,
@@ -207,6 +246,8 @@ interface Op {
   security: unknown[];
   role?: string;
   body?: Schema;
+  /** Query parameters, as OpenAPI writes them. */
+  query?: Schema[];
   params?: string[];
   responses: Record<string, unknown>;
 }
@@ -217,7 +258,7 @@ const op = (o: Op) => ({
   summary: o.summary,
   ...(o.description && { description: o.description }),
   security: o.security,
-  ...(o.params && { parameters: o.params.map(pathParam) }),
+  ...((o.params || o.query) && { parameters: [...(o.params ?? []).map(pathParam), ...(o.query ?? [])] }),
   ...(o.body && { requestBody: body(o.body) }),
   responses: o.responses,
   ...(o.role && { "x-openasy-role": o.role }),
@@ -464,6 +505,44 @@ const paths = {
       security: signedIn,
       params: ["id"],
       responses: { "204": empty("Removed"), ...problems(401, 403, 404) },
+    }),
+  },
+  "/api/v1/auth/audit": {
+    get: op({
+      operationId: "authAudit",
+      summary: "Read the audit log",
+      description:
+        "Who signed in, what was changed and by whom, and what was refused, the newest first. Entries can not be changed, and are kept 400 days. A product with an audit log of its own answers 404.",
+      security: admin,
+      role: "admin",
+      query: [
+        { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 1000, default: 100 } },
+        { name: "before", in: "query", description: "The `next` of the page before.", schema: { type: "integer", minimum: 1 } },
+        { name: "type", in: "query", schema: str },
+        { name: "q", in: "query", description: "Looks in names, paths, targets and details.", schema: { type: "string", maxLength: 200 } },
+      ],
+      responses: {
+        "200": json(obj({ entries: { type: "array", items: ref("AuthAuditEntry") }, next: nullable({ type: "integer" }) })),
+        ...problems(400, 401, 403, 404),
+      },
+    }),
+  },
+  "/api/v1/auth/backups": {
+    get: op({
+      operationId: "authBackups",
+      summary: "List the backups",
+      description:
+        "The copies of the product's database, made once a day and before every upgrade (ADR 0012). Restoring one is a command, with the product stopped.",
+      security: admin,
+      role: "admin",
+      responses: { "200": json(ref("AuthBackups")), ...problems(401, 403) },
+    }),
+    post: op({
+      operationId: "authMakeBackup",
+      summary: "Make a backup now",
+      security: signedIn,
+      role: "admin",
+      responses: { "202": json(ref("AuthBackups"), "Being made"), ...problems(401, 403, 409) },
     }),
   },
   "/api/v1/auth/access": {

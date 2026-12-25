@@ -147,6 +147,11 @@ describe("/api/v1/auth matches its OpenAPI description", () => {
       link: string;
     };
     await check(o, "POST", "/api/v1/auth/members", undefined, { email: "ed@example.com", role: "editor" });
+    expect((await check(o, "GET", "/api/v1/auth/audit")).body.entries.length).toBeGreaterThan(0);
+    await check(o, "GET", "/api/v1/auth/audit", "/api/v1/auth/audit?limit=x");
+    await check(o, "GET", "/api/v1/auth/backups");
+    // A database in memory has no file to copy.
+    expect((await check(o, "POST", "/api/v1/auth/backups")).status).toBe(409);
     await check(o, "GET", "/api/v1/auth/members");
     await check(o, "GET", "/api/v1/auth/access");
     const token = new URL(invited.link).searchParams.get("link")!;

@@ -6,7 +6,7 @@ import { useLocalePreference, useThemePreference } from "@openasy/ui";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Preferences } from "../src/client.ts";
-import { AccountSettings, AuthGate, useAccountMenu, useAuth } from "../src/react.tsx";
+import { AccountSettings, AuditLog, AuthGate, BackupsSettings, useAccountMenu, useAuth } from "../src/react.tsx";
 
 const IDENTITY = "https://id.example.com";
 
@@ -176,5 +176,56 @@ describe("preferences kept in Identity", () => {
     await waitFor(() => expect(screen.getByTestId("shown").textContent).toContain("Uma"));
     act(() => screen.getByText("light").click());
     await waitFor(() => expect(sent).toEqual([{ url: "/api/v1/auth/me/preferences", body: { theme: "light" } }]));
+  });
+});
+
+describe("audit log and backups", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  it("names a change with the product's own words, and asks for the older ones", async () => {
+    const entry = { at: "2026-12-25T10:00:00Z", actorKind: "person", actorId: "u1", target: null, status: 200, ip: "10.0.0.9", detail: null };
+    const asked: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/openapi.json") return json({ paths: { "/api/v1/deals/{id}": { patch: { summary: "Change a deal" } } } });
+        asked.push(url);
+        return url.includes("before=")
+          ? json({ entries: [{ ...entry, id: 1, type: "sign-in", actorName: "Ada", method: null, path: null }], next: null })
+          : json({ entries: [{ ...entry, id: 2, type: "change", actorName: "Uma", method: "PATCH", path: "/api/v1/deals/7" }], next: 2 });
+      }),
+    );
+    render(<AuditLog />);
+    await screen.findByText("Change a deal");
+    expect(screen.getByText("PATCH /api/v1/deals/7")).toBeTruthy();
+    await act(async () => screen.getByRole("button", { name: "Show older" }).click());
+    await screen.findByText("Ada");
+    expect(screen.queryByRole("button", { name: "Show older" })).toBeNull();
+    expect(asked.at(-1)).toBe("/api/v1/auth/audit?before=2");
+  });
+
+  it("shows the copies, a failure and the command that restores one", async () => {
+    const state = {
+      enabled: true,
+      folder: "/data/backups",
+      keep: { daily: 7, weekly: 4, monthly: 12 },
+      encrypted: true,
+      running: false,
+      bytes: 2_400_000,
+      freeBytes: 50e9,
+      error: { at: "2026-12-25T10:00:00Z", detail: "not enough space" },
+      backups: [{ name: "crm-1-daily.db.gz.sealed", kind: "daily", at: "2026-12-24T10:00:00Z", bytes: 2_400_000, sealed: true }],
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_: string, init: RequestInit = {}) => (calls.push(init.method ?? "GET"), json(state))),
+    );
+    render(<BackupsSettings />);
+    await screen.findByText("The last backup failed");
+    expect(screen.getByText(/2\.4 MB used, 50 GB free in \/data\/backups/)).toBeTruthy();
+    expect(screen.getByText(/backup-cli\.js restore crm-1-daily/)).toBeTruthy();
+    await act(async () => screen.getByRole("button", { name: "Back up now" }).click());
+    expect(calls).toEqual(["GET", "POST"]);
   });
 });

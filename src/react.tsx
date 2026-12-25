@@ -39,6 +39,8 @@ import {
   takeAuthParams,
   type AccessFile,
   type ApiToken,
+  type AuditEntry,
+  type Backups,
   type Me,
   type Member,
   type Methods,
@@ -53,7 +55,18 @@ import en from "./messages/en.json" with { type: "json" };
 import tr from "./messages/tr.json" with { type: "json" };
 import { PRESETS } from "./presets.ts";
 
-export { auth, AuthApiError, type AccessFile, type Me, type Member, type Preferences, type Provider, type Role } from "./client.ts";
+export {
+  auth,
+  AuthApiError,
+  type AccessFile,
+  type AuditEntry,
+  type Backups,
+  type Me,
+  type Member,
+  type Preferences,
+  type Provider,
+  type Role,
+} from "./client.ts";
 
 /** `t(key, values)` in the BrandProvider locale. The words are in messages/<locale>.json. */
 const useT = defineMessages("auth", { en, tr, de });
@@ -1551,6 +1564,218 @@ export function TokensSettings() {
             </tr>
           ))}
         </Table>
+      </Panel>
+    </div>
+  );
+}
+
+// ---- Audit log ----------------------------------------------------------------------------------------------------
+
+const AUDIT_TYPES = [
+  "change",
+  "refused",
+  "sign-in",
+  "sign-in-failed",
+  "sign-out",
+  "session-ended",
+  "setup",
+  "password-changed",
+  "mfa-enabled",
+  "mfa-removed",
+  "member-invited",
+  "member-updated",
+  "member-removed",
+  "token-created",
+  "token-revoked",
+  "provider-added",
+  "provider-updated",
+  "provider-removed",
+  "access-applied",
+  "access-refused",
+  "backup-made",
+  "backup-failed",
+] as const;
+const isAuditType = (type: string): type is (typeof AUDIT_TYPES)[number] => (AUDIT_TYPES as readonly string[]).includes(type);
+const FAILED = new Set(["refused", "sign-in-failed", "session-ended", "access-refused", "backup-failed"]);
+
+/** What a request does in words, from the product's own API description: "PATCH /api/v1/deals/7" is "Change a deal". */
+function useOperations() {
+  const [find, setFind] = useState<(method: string, path: string) => string | undefined>(() => () => undefined);
+  useEffect(() => {
+    let on = true;
+    fetch("/api/openapi.json")
+      .then((r) => (r.ok ? (r.json() as Promise<{ paths?: Record<string, Record<string, { summary?: string }>> }>) : undefined))
+      .then((spec) => {
+        if (!on || !spec?.paths) return;
+        const all = Object.entries(spec.paths)
+          .map(([path, methods]) => ({ parts: path.split("/"), methods }))
+          // A path with fewer placeholders is the closer match: /deals/export before /deals/{id}.
+          .sort((a, b) => a.parts.filter((p) => p.includes("{")).length - b.parts.filter((p) => p.includes("{")).length);
+        setFind(() => (method: string, path: string) => {
+          const parts = path.split("/");
+          const match = all.find(
+            (o) => o.methods[method.toLowerCase()] && o.parts.length === parts.length && o.parts.every((p, i) => p.includes("{") || p === parts[i]),
+          );
+          return match?.methods[method.toLowerCase()]?.summary;
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      on = false;
+    };
+  }, []);
+  return find;
+}
+
+/** Settings → Audit log (ADR 0013): who did what, the newest first. */
+export function AuditLog() {
+  const t = useT();
+  const operation = useOperations();
+  const [q, setQ] = useState("");
+  const [type, setType] = useState("");
+  const [rows, setRows] = useState<AuditEntry[]>();
+  const [next, setNext] = useState<number | null>(null);
+  const [error, setError] = useState<string>();
+  const latest = useRef(0);
+
+  const load = useCallback(
+    async (before?: number) => {
+      const mine = ++latest.current;
+      try {
+        const page = await auth.audit({ q: q.trim(), type, before });
+        if (mine !== latest.current) return;
+        setError(undefined);
+        setRows((old) => (before ? [...(old ?? []), ...page.entries] : page.entries));
+        setNext(page.next);
+      } catch (err) {
+        if (mine === latest.current) setError(message(err));
+      }
+    },
+    [q, type],
+  );
+  useEffect(() => {
+    const timer = setTimeout(() => void load(), q ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [load, q]);
+
+  const what = (e: AuditEntry) => (e.method && e.path && operation(e.method, e.path)) || (isAuditType(e.type) ? t(`audit.type.${e.type}`) : e.type);
+  const who = (e: AuditEntry) => e.actorName ?? (e.actorKind === "system" && e.type !== "sign-in-failed" ? t("audit.system") : t("audit.unknown"));
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Panel title={t("audit.title")} description={t("audit.body")}>
+        <div className="flex flex-wrap items-end gap-2">
+          <TextField label={t("audit.search")} type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("audit.searchHint")} />
+          <SelectField
+            label={t("audit.show")}
+            value={type}
+            onChange={(e) => setType(e.target.value)}
+            options={[{ value: "", label: t("audit.everything") }, ...AUDIT_TYPES.map((v) => ({ value: v, label: t(`audit.type.${v}`) }))]}
+          />
+        </div>
+        <Problem error={error} />
+        <Table label={t("audit.title")} head={[t("audit.time"), t("audit.who"), t("audit.what"), t("audit.on"), t("audit.address")]} minWidth="52rem">
+          {(rows ?? []).map((e) => (
+            <tr key={e.id}>
+              <Cell>{when(t, e.at)}</Cell>
+              <Cell>
+                {who(e)} {e.actorKind === "token" && <Badge>{t("audit.token")}</Badge>}
+              </Cell>
+              <Cell>
+                <span className="flex flex-wrap items-center gap-1.5">
+                  {what(e)}
+                  {FAILED.has(e.type) && <Badge tone="danger">{t(e.type === "refused" ? "audit.type.refused" : "common.failed")}</Badge>}
+                </span>
+                {e.detail && <span className="block text-xs text-fg-muted">{e.detail}</span>}
+              </Cell>
+              <Cell mono>{e.path ? `${e.method} ${e.path}` : (e.target ?? "")}</Cell>
+              <Cell mono>{e.ip ?? ""}</Cell>
+            </tr>
+          ))}
+        </Table>
+        {rows?.length === 0 && <p className="p-4 text-sm text-fg-muted">{t("audit.none")}</p>}
+      </Panel>
+      {next !== null && (
+        <span>
+          <Button onClick={() => void load(next)}>{t("audit.more")}</Button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ---- Backups ------------------------------------------------------------------------------------------------------
+
+const size = (bytes: number) => {
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  const i = bytes < 1 ? 0 : Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3));
+  return `${(bytes / 1000 ** i).toLocaleString(undefined, { maximumFractionDigits: i > 1 ? 1 : 0 })} ${units[i]}`;
+};
+
+/** Settings → Backups (ADR 0012): the copies of the product's database, one more now, and how to restore one. */
+export function BackupsSettings() {
+  const t = useT();
+  const [state, setState] = useState<Backups>();
+  const [error, setError] = useState<string>();
+  const load = useCallback(() => auth.backups().then(setState, (err: unknown) => setError(message(err))), []);
+  useEffect(() => void load(), [load]);
+  const running = state?.running ?? false;
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => void load(), 1500);
+    return () => clearInterval(timer);
+  }, [running, load]);
+
+  if (!state) return <Problem error={error} />;
+  if (!state.enabled) return <Callout tone="warning" title={t("backups.off")} />;
+  const command = `node_modules/@openasy/auth/dist/backup-cli.js restore ${state.backups[0]?.name ?? "latest"}`;
+  return (
+    <div className="flex flex-col gap-4">
+      <Problem error={error} />
+      {state.error && (
+        <Callout tone="danger" title={t("backups.failed")}>
+          {state.error.detail} ({when(t, state.error.at)})
+        </Callout>
+      )}
+      <Panel
+        title={t("backups.title")}
+        description={t("backups.body")}
+        actions={
+          <Button
+            variant="primary"
+            icon={<Plus />}
+            disabled={running}
+            onClick={() => {
+              setError(undefined);
+              auth.makeBackup().then(setState, (err: unknown) => setError(message(err)));
+            }}
+          >
+            {t(running ? "backups.making" : "backups.make")}
+          </Button>
+        }
+      >
+        <div className="flex flex-col gap-1.5 text-sm text-fg-muted">
+          {state.keep && <p>{t("backups.keep", state.keep)}</p>}
+          <p>{t("backups.space", { used: size(state.bytes), free: state.freeBytes === null ? "?" : size(state.freeBytes), folder: state.folder ?? "" })}</p>
+          <p>{t("backups.elsewhere")}</p>
+          <p>{t(state.encrypted ? "backups.key" : "backups.noKey")}</p>
+        </div>
+        <Table label={t("backups.title")} head={[t("backups.made"), t("backups.kind"), t("backups.size"), t("backups.file")]} minWidth="44rem">
+          {state.backups.map((b) => (
+            <tr key={b.name}>
+              <Cell>{when(t, b.at)}</Cell>
+              <Cell>{t(`backups.${b.kind}`)}</Cell>
+              <Cell>{size(b.bytes)}</Cell>
+              <Cell mono>{b.name}</Cell>
+            </tr>
+          ))}
+        </Table>
+        {state.backups.length === 0 && <p className="p-4 text-sm text-fg-muted">{t("backups.none")}</p>}
+      </Panel>
+      <Panel title={t("backups.restore")} description={t("backups.restoreBody")}>
+        <code className="block rounded-md bg-canvas p-2 font-mono text-xs text-fg" style={{ overflowWrap: "anywhere" }}>
+          {`docker compose run --rm <service> ${command}`}
+        </code>
       </Panel>
     </div>
   );

@@ -18,7 +18,7 @@ export async function startProduct(opts: Partial<AuthOptions> = {}, port = 0) {
   let origin = "http://localhost";
   const server: Server = createServer(async (req, res) => {
     if (await auth.handle(req, res)) return;
-    const role = /^\/api\/v1\/needs\/(viewer|editor|admin|owner)$/.exec(req.url ?? "")?.[1] as "viewer" | undefined;
+    const role = /^\/api\/v1\/needs\/(viewer|editor|admin|owner)$/.exec((req.url ?? "").split("?")[0]!)?.[1] as "viewer" | undefined;
     if (!role) return res.writeHead(404).end();
     try {
       const p = auth.authorize(req, role);

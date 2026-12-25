@@ -25,7 +25,7 @@ SAML 2.0, LDAP, trusted proxy headers and GitHub sign-in are planned (see ADR 00
 Each release attaches the built package to its [GitHub release](https://github.com/openasy/auth/releases); no registry or token is needed.
 
 ```bash
-npm install https://github.com/openasy/auth/releases/download/v0.9.0/openasy-auth-0.9.0.tgz
+npm install https://github.com/openasy/auth/releases/download/v0.13.0/openasy-auth-0.13.0.tgz
 ```
 
 Node 26 or later.
@@ -42,7 +42,7 @@ const auth = createAuth({
   origin: "https://vulns.example.com",
   secretsKey, // 32 bytes from a mounted secret (ADR 0021); TOTP secrets are encrypted with it
   oidc: [{ id: "corp", name: "Corp SSO", issuer: "https://login.example.com", clientId: "vulns", clientSecret, roleMapping: { "vulns-admins": "admin" } }],
-  onEvent: (e) => log("info", "auth", e), // audit log (ADR 0013)
+  onEvent: (e) => log("info", "auth", e), // the audit log's events, for a SIEM (ADR 0013)
 });
 
 createServer(async (req, res) => {
@@ -203,6 +203,53 @@ const result = await auth.signIn(email, password); // { status: "mfa-required" }
 
 The screens themselves are in [`@openasy/ui`](https://github.com/openasy/ui).
 
+### Audit log
+
+`createAuth` keeps an audit log in the product's database (ADR 0013), shown by `<AuditLog />` and read at
+`GET /api/v1/auth/audit`. A product writes nothing for it: `handle()` sees every request and `authorize()` knows who
+makes it.
+
+- **What is in it:** sign-ins and failures, changes to members, tokens and providers, every request that changes
+  something and needs the editor role or higher, and every request refused for want of a role. For a request it holds
+  the method, the path without its query, the status and the address, never the body.
+- **What is not:** reading, and what every viewer may do.
+- **It cannot be changed:** the database refuses an update, and a deletion before 400 days. Someone who can write to the
+  database file can still get around that, so send the product's JSON log to a SIEM, which gets the same events.
+- **A script's repeated calls** are kept 60 times an hour per person or token and path. One more entry then says that
+  it went on.
+
+A product with a log of its own passes `audit: false`.
+
+### Backups
+
+The same package copies the product's SQLite file (ADR 0012): once a day, and before every upgrade. `purge()` starts the
+copy that is due. In the product's `openDb`, before its migrations run:
+
+```ts
+if (row.v > 0 && row.v < MIGRATIONS.length) backupBeforeUpgrade(db); // throws, and nothing is migrated, when no copy can be made
+```
+
+- A copy is compressed, encrypted with a key derived from `secretsKey`, read back, opened and checked before it is
+  listed. Without `secretsKey` it is only compressed.
+- Copies go to `backups/` next to the database. **That is the same disk:** copy the folder to another machine, or mount
+  one and name it in `OPENASY_BACKUP_DIR`. Keep the secrets key somewhere else; without it a copy cannot be restored.
+- `OPENASY_BACKUP_KEEP` is `7,4,12` (daily, weekly, monthly) unless set, or `off`. The last 5 made before an upgrade
+  and the last 5 made by hand are kept too.
+- Only the SQLite file is copied. What a product keeps elsewhere, such as log lines, metrics, or the data of Stalwart,
+  OpenCloud, Vaultwarden and Synapse, needs a backup of its own.
+
+`<BackupsSettings />` shows them. Restoring is a command, with the product stopped:
+
+```bash
+docker compose stop crm
+docker compose run --rm crm node_modules/@openasy/auth/dist/backup-cli.js list
+docker compose run --rm crm node_modules/@openasy/auth/dist/backup-cli.js restore latest   # or a name from the list
+docker compose start crm
+```
+
+On a new server, copy the backup file and the key there first and give the file's path instead of a name. The database
+that was replaced stays next to the new one.
+
 ## Routes
 
 All under `/api/v1/auth`. Errors are RFC 9457 problems with a stable `code`.
@@ -223,6 +270,8 @@ All under `/api/v1/auth`. Errors are RFC 9457 problems with a stable `code`.
 | `POST /me/passkeys/options`, `POST /me/passkeys`, `DELETE /me/passkeys/:id` | signed in |
 | `GET`, `POST /members`, `PATCH`, `DELETE /members/:id`, `POST /members/:id/reset` | admin (owners for owners) |
 | `GET`, `POST /tokens`, `DELETE /tokens/:id` | admin |
+| `GET /audit` | admin: the audit log, in pages, with `type` and `q` |
+| `GET`, `POST /backups` | admin: the backups, and one more now |
 | `GET /providers` | admin: identity providers from the environment and from Settings, never their secrets |
 | `POST /providers`, `PATCH`, `DELETE /providers/:id`, `POST /providers/discover` | owner: a role mapping can make anyone in a group an owner |
 
@@ -230,7 +279,7 @@ All under `/api/v1/auth`. Errors are RFC 9457 problems with a stable `code`.
 
 - Email: invitations and password resets are links an admin passes on.
 - Binding sessions to a key held by the device (Device Bound Session Credentials), once browsers support it widely.
-- Custom roles from named permissions (ADR 0003).
+- A continuous copy to S3-compatible storage (ADR 0012).
 
 ## Licence
 

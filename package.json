@@ -1,6 +1,6 @@
 {
   "name": "@openasy/auth",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Sign-in shared by every OpenAsy product: local accounts, MFA (TOTP and passkeys), OIDC, sessions, members and scoped API tokens.",
   "license": "Apache-2.0",
   "type": "module",
@@ -11,6 +11,9 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "openasy-backup": "dist/backup-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

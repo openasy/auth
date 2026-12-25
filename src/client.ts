@@ -76,6 +76,35 @@ export interface Session {
   current: boolean;
 }
 
+/** One line of the audit log (ADR 0013). */
+export interface AuditEntry {
+  id: number;
+  at: string;
+  type: string;
+  actorKind: "person" | "token" | "system";
+  actorId: string | null;
+  actorName: string | null;
+  target: string | null;
+  method: string | null;
+  path: string | null;
+  status: number | null;
+  ip: string | null;
+  detail: string | null;
+}
+
+/** The copies of the product's database (ADR 0012). */
+export interface Backups {
+  enabled: boolean;
+  folder: string | null;
+  keep: { daily: number; weekly: number; monthly: number } | null;
+  encrypted: boolean;
+  running: boolean;
+  bytes: number;
+  freeBytes: number | null;
+  error: { at: string; detail: string } | null;
+  backups: Array<{ name: string; kind: "daily" | "upgrade" | "manual"; at: string; bytes: number; sealed: boolean }>;
+}
+
 export interface ApiToken {
   id: string;
   name: string;
@@ -217,6 +246,13 @@ export const auth = {
   createToken: (b: { name: string; role: ApiToken["role"]; expiresInDays?: number }) =>
     call<{ id: string; name: string; role: ApiToken["role"]; expiresAt: string; token: string }>("/tokens", { body: b }),
   revokeToken: (id: string) => call<void>(`/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  audit: (q: { before?: number; type?: string; q?: string } = {}) => {
+    const s = new URLSearchParams(Object.entries(q).flatMap(([k, v]) => (v ? [[k, String(v)]] : [])));
+    return call<{ entries: AuditEntry[]; next: number | null }>(`/audit?${s}`);
+  },
+  backups: () => call<Backups>("/backups"),
+  makeBackup: () => call<Backups>("/backups", { method: "POST" }),
 
   providers: () => call<{ providers: Provider[]; redirectUriTemplate: string }>("/providers"),
   addProvider: (b: ProviderChange) => call<Provider>("/providers", { body: b }),

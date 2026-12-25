@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { backupBeforeUpgrade } from "./backup.ts";
 
 // Forward-only migrations (ADR 0010): append new entries, never edit or remove old ones. The tables live in the
 // product's own SQLite file (ADR 0011) with an `auth_` prefix and their own migration table, so they never clash
@@ -162,6 +163,29 @@ const MIGRATIONS: Array<string | Migration> = [
      rules TEXT NOT NULL,
      applied_at TEXT NOT NULL
    )`,
+  `-- 0.13.0: the audit log (ADR 0013, audit.ts). Rows are only added: the triggers refuse a change, and a deletion
+   -- before the 400 days are over. actor_name stays when the person or token is removed.
+   CREATE TABLE auth_audit (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     at TEXT NOT NULL,
+     type TEXT NOT NULL,
+     actor_kind TEXT NOT NULL CHECK (actor_kind IN ('person', 'token', 'system')),
+     actor_id TEXT,
+     actor_name TEXT,
+     target TEXT,
+     method TEXT,
+     path TEXT,
+     status INTEGER,
+     ip TEXT,
+     detail TEXT
+   );
+   CREATE INDEX auth_audit_at ON auth_audit (at);
+   CREATE INDEX auth_audit_type ON auth_audit (type, id);
+   CREATE TRIGGER auth_audit_no_update BEFORE UPDATE ON auth_audit
+     BEGIN SELECT RAISE(ABORT, 'the audit log cannot be changed'); END;
+   CREATE TRIGGER auth_audit_no_delete BEFORE DELETE ON auth_audit
+     WHEN OLD.at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-400 days')
+     BEGIN SELECT RAISE(ABORT, 'the audit log cannot be deleted before 400 days'); END`,
 ];
 
 /** Migrates forward; `until` stops after that many migrations, for tests of upgrades. */
@@ -169,6 +193,7 @@ export function migrate(db: DatabaseSync, until = MIGRATIONS.length) {
   db.exec("PRAGMA foreign_keys = ON");
   db.exec("CREATE TABLE IF NOT EXISTS auth_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
   const row = db.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM auth_schema_migrations").get() as { v: number };
+  if (row.v > 0 && row.v < until) backupBeforeUpgrade(db);
   for (let v = row.v; v < until; v++) {
     const m = MIGRATIONS[v]!;
     const { sql, rebuild = false } = typeof m === "string" ? { sql: m } : m;

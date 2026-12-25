@@ -24,6 +24,8 @@ import {
   verifyPassword,
 } from "./crypto.ts";
 import { accessFromEnv, grantFor, watchAccess, type AccessFileState, type AccessGrant, type AccessRule } from "./access.ts";
+import { createAuditLog, type NewAuditEntry } from "./audit.ts";
+import { createBackups } from "./backup.ts";
 import { migrate } from "./db.ts";
 import { brandFromEnv, type BrandSettings } from "./env.ts";
 import { AuthError, clientIp, cookie, email as readEmail, parseCookies, readJson, SECURITY_HEADERS, sendJson, sendProblem, str } from "./http.ts";
@@ -37,6 +39,8 @@ export type { OidcProvider } from "./oidc.ts";
 export { PRESETS, preset, type ProviderPreset } from "./presets.ts";
 export { brandFromEnv, identityOrigin, oidcFromEnv, readSecretsKey, type BrandSettings } from "./env.ts";
 export { authOpenApi, mergeOpenApi } from "./openapi.ts";
+export type { AuditEntry } from "./audit.ts";
+export { backupBeforeUpgrade, type Backup } from "./backup.ts";
 export { accessFromEnv, grantFor, parseAccess, type AccessFileState, type AccessGrant, type AccessRule } from "./access.ts";
 
 export interface AuthOptions {
@@ -100,10 +104,15 @@ export interface AuthOptions {
   };
   /** Where links in invitations and the first-start message point. Defaults use query strings on the origin. */
   links?: { setup?: (token: string) => string; password?: (token: string) => string; signIn?: (error?: string) => string };
-  /** Every sign-in, failure and change to people or tokens, for the audit log (ADR 0013). */
+  /**
+   * Every sign-in, failure and change, as it happens, for the product's JSON log and through it a SIEM (ADR 0013). The
+   * audit log people read is kept here, in the product's database.
+   */
   onEvent?: (event: AuthEvent) => void;
   /** The install's brand (ADR 0053); read from OPENASY_ORGANIZATION, OPENASY_ACCENT, OPENASY_LOGO and OPENASY_FAVICON when not given. */
   brand?: BrandSettings;
+  /** false for a product with an audit log of its own, such as Identity. */
+  audit?: boolean;
   /** For tests. */
   now?: () => number;
 }
@@ -127,13 +136,22 @@ export interface AuthEvent {
     | "provider-updated"
     | "provider-removed"
     | "access-applied"
-    | "access-refused";
+    | "access-refused"
+    /** A change through the product's own API, and a request someone had no role for. */
+    | "change"
+    | "refused"
+    | "backup-made"
+    | "backup-failed";
   /** Who did it, when known. */
   actor?: string;
   /** Whom it was done to, when that is someone else. */
   target?: string;
+  /** How someone signed in; for `change` and `refused`, the request's method. */
   method?: string;
-  ip: string;
+  /** For `change` and `refused`: the request's path, without its query, and the status it was answered with. */
+  path?: string;
+  status?: number;
+  ip?: string;
   detail?: string;
 }
 
@@ -252,7 +270,6 @@ export function createAuth(opts: AuthOptions) {
     signIn: opts.links?.signIn ?? ((e?: string) => `${origin}/${e ? `?auth_error=${encodeURIComponent(e)}` : ""}`),
   };
   const oidc = createOidc((id) => `${origin}${PREFIX}/oidc/${id}/callback`);
-  const emit = (e: AuthEvent) => opts.onEvent?.(e);
 
   // __Host- cookies are only sent to this exact host, over HTTPS, for every path.
   const C = secure
@@ -262,6 +279,56 @@ export function createAuth(opts: AuthOptions) {
   const clearCookie = (name: string) => cookie(name, "", { secure, maxAge: 0 });
 
   migrate(db);
+
+  // ---- Audit log and backups --------------------------------------------------------------------------------------
+
+  const audit = opts.audit === false ? undefined : createAuditLog(db, now);
+  const personName = (id: string) => {
+    const u = userRow(id);
+    return u && (u.name === u.email ? u.email : `${u.name} (${u.email})`);
+  };
+
+  function emit(e: AuthEvent) {
+    const entry: NewAuditEntry = { ...e, target: (e.target && personName(e.target)) ?? e.target };
+    if (e.actor) Object.assign(entry, { actorKind: "person", actorId: e.actor, actorName: personName(e.actor) });
+    // `method` in the log is the request's; how someone signed in is told with the rest.
+    entry.method = null;
+    entry.detail = [e.method, e.detail].filter(Boolean).join(": ") || null;
+    // Failed sign-ins count together, whatever address was tried, so guessing does not fill the disk.
+    audit?.record(entry, e.type === "sign-in-failed" ? "" : `${e.target ?? ""} ${e.detail ?? ""}`);
+    opts.onEvent?.(e);
+  }
+
+  // Each request that handle() saw, so authorize() can tell how it was answered.
+  const responses = new WeakMap<IncomingMessage, ServerResponse>();
+  const watched = new WeakSet<IncomingMessage>();
+
+  /** Writes what someone who may edit or manage changed, once it was answered, and what was refused. */
+  function auditRequest(req: IncomingMessage, p: Principal, min: Role, refused: boolean) {
+    const res = responses.get(req);
+    if (!audit || !res || watched.has(req)) return;
+    const { method = "GET" } = req;
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    // Reading is not kept, nor what every viewer may do; the sign-in routes tell their own changes with emit().
+    if (!refused && (SAFE.has(method) || !atLeast(min, "editor") || path.startsWith(`${PREFIX}/`))) return;
+    watched.add(req);
+    const ip = clientIp(req);
+    res.once("finish", () => {
+      if (!refused && res.statusCode >= 400) return;
+      const type = refused ? "refused" : "change";
+      const who = p.kind === "session" ? { actorId: p.user.id, actorName: personName(p.user.id) ?? p.user.email } : { actorId: p.tokenId, actorName: p.name };
+      const detail = refused ? `needs the ${min} role` : null;
+      const entry = { type, actorKind: p.kind === "session" ? "person" : "token", ...who, method, path, status: res.statusCode, ip, detail } as const;
+      try {
+        audit.record(entry, `${method} ${path}`);
+      } catch {
+        // The answer is already sent; the event still goes to the product's log.
+      }
+      opts.onEvent?.({ type, actor: who.actorId, method, path, status: res.statusCode, ip, ...(detail && { detail }) });
+    });
+  }
+
+  const backups = createBackups({ db, product, secretsKey: opts.secretsKey, now, onEvent: emit });
 
   // ---- Data access ----------------------------------------------------------------------------------------------
 
@@ -576,7 +643,9 @@ export function createAuth(opts: AuthOptions) {
       if (!allowMfaSetup && mfaSetupRequired(s.user, s.method)) throw new AuthError(403, "mfa-setup-required", "Set up two-step verification to continue.");
       p = { kind: "session", user: toUser(s.user), role: s.user.role, sessionId: s.sessionId, method: s.method, mfa: s.mfa, factor: s.factor };
     }
-    if (!atLeast(p.role, min)) throw new AuthError(403, "forbidden", `This needs the ${min} role or higher.`);
+    const refused = !atLeast(p.role, min);
+    auditRequest(req, p, min, refused);
+    if (refused) throw new AuthError(403, "forbidden", `This needs the ${min} role or higher.`);
     return p;
   }
 
@@ -1482,6 +1551,52 @@ export function createAuth(opts: AuthOptions) {
         return { members: rows.map(toUser) };
       },
     },
+    // Settings → Audit log (ADR 0013).
+    {
+      method: "GET",
+      path: "/audit",
+      handle: ({ req, url }) => {
+        authorize(req, "admin");
+        if (!audit) throw new AuthError(404, "not-found", "This product keeps an audit log of its own.");
+        const number = (name: string, fallback: number | undefined, max: number) => {
+          const v = url.searchParams.get(name);
+          if (v === null) return fallback;
+          if (!/^[1-9]\d{0,14}$/.test(v) || Number(v) > max) throw new AuthError(400, "invalid-body", `${name} must be a whole number from 1 to ${max}.`);
+          return Number(v);
+        };
+        const limit = number("limit", 100, 1000)!;
+        const entries = audit.list({
+          limit: limit + 1,
+          before: number("before", undefined, Number.MAX_SAFE_INTEGER),
+          type: url.searchParams.get("type") || undefined,
+          q: url.searchParams.get("q")?.slice(0, 200) || undefined,
+        });
+        const more = entries.length > limit;
+        if (more) entries.pop();
+        return { entries, next: more ? entries.at(-1)!.id : null };
+      },
+    },
+    // Settings → Backups (ADR 0012). Restoring needs the product stopped, so it is a command, not a request.
+    {
+      method: "GET",
+      path: "/backups",
+      handle: ({ req }) => {
+        authorize(req, "admin");
+        return backups.state();
+      },
+    },
+    {
+      method: "POST",
+      path: "/backups",
+      handle: ({ req, res }) => {
+        sessionPrincipal(req, "admin");
+        if (!backups.enabled) throw new AuthError(409, "not-configured", "Backups are off in this install (OPENASY_BACKUP_KEEP).");
+        if (backups.state().running) throw new AuthError(409, "conflict", "A backup is being made.");
+        // A failure is told through the event, and in the state.
+        backups.make().catch(() => undefined);
+        sendJson(res, 202, backups.state());
+      },
+    },
     // Where roles come from: the access file, when it is in use (ADR 0074).
     {
       method: "GET",
@@ -1800,6 +1915,7 @@ export function createAuth(opts: AuthOptions) {
   return {
     /** Answers requests under /api/v1/auth and returns true; returns false for every other path. */
     async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+      responses.set(req, res);
       const url = new URL(req.url ?? "/", "http://localhost");
       if (!url.pathname.startsWith(`${PREFIX}/`)) return false;
       const cors = preferenceOrigin(req);
@@ -1861,12 +1977,17 @@ export function createAuth(opts: AuthOptions) {
       return links.setup(createChallenge("setup", null, {}, 7 * 86_400_000));
     },
 
-    /** Deletes expired sessions and challenges. Call it every few minutes. */
+    /** Deletes expired sessions, challenges and audit entries, and makes the backup that is due. Call it every few minutes. */
     purge() {
       const t = iso();
       db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ? OR last_seen_at <= ?").run(t, iso(now() - idleMs));
       db.prepare("DELETE FROM auth_challenges WHERE expires_at <= ?").run(t);
+      audit?.purge();
+      void backups.tick();
     },
+
+    /** The backups, for a product's health and metrics (ADR 0012). */
+    backups,
 
     /** True when TOTP secrets are stored in clear because no secrets key was given. */
     secretsInClear: !opts.secretsKey,
